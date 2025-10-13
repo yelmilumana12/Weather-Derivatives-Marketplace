@@ -6,6 +6,12 @@
 (define-constant err-already-settled (err u104))
 (define-constant err-unauthorized (err u105))
 
+(define-constant err-pool-insufficient-funds (err u106))
+(define-constant err-pool-not-found (err u107))
+(define-constant err-already-in-pool (err u108))
+
+(define-data-var pool-nonce uint u0)
+
 (define-data-var contract-nonce uint u0)
 (define-data-var oracle-address principal tx-sender)
 
@@ -161,3 +167,77 @@
 
 (define-read-only (get-oracle-address)
   (var-get oracle-address))
+
+
+(define-map risk-pools
+  { pool-id: uint }
+  {
+    pool-name: (string-ascii 64),
+    total-capital: uint,
+    available-capital: uint,
+    total-participants: uint,
+    is-active: bool
+  })
+
+(define-map pool-participants
+  { pool-id: uint, participant: principal }
+  { stake: uint })
+
+(define-public (create-risk-pool (pool-name (string-ascii 64)))
+  (let ((pool-id (var-get pool-nonce)))
+    (map-set risk-pools
+      { pool-id: pool-id }
+      { pool-name: pool-name, total-capital: u0, available-capital: u0, total-participants: u0, is-active: true })
+    (var-set pool-nonce (+ pool-id u1))
+    (ok pool-id)))
+
+(define-public (join-pool (pool-id uint) (stake-amount uint))
+  (let ((pool-data (unwrap! (map-get? risk-pools { pool-id: pool-id }) err-pool-not-found))
+        (existing-stake (get stake (default-to { stake: u0 } 
+          (map-get? pool-participants { pool-id: pool-id, participant: tx-sender })))))
+    (if (get is-active pool-data)
+      (if (>= (get-balance tx-sender) stake-amount)
+        (begin
+          (try! (transfer-internal tx-sender (as-contract tx-sender) stake-amount))
+          (map-set pool-participants
+            { pool-id: pool-id, participant: tx-sender }
+            { stake: (+ existing-stake stake-amount) })
+          (map-set risk-pools
+            { pool-id: pool-id }
+            (merge pool-data 
+              { total-capital: (+ (get total-capital pool-data) stake-amount),
+                available-capital: (+ (get available-capital pool-data) stake-amount),
+                total-participants: (if (is-eq existing-stake u0) 
+                  (+ (get total-participants pool-data) u1) 
+                  (get total-participants pool-data)) }))
+          (ok true))
+        err-insufficient-payment)
+      err-pool-not-found)))
+
+(define-public (exit-pool (pool-id uint) (withdrawal-amount uint))
+  (let ((pool-data (unwrap! (map-get? risk-pools { pool-id: pool-id }) err-pool-not-found))
+        (participant-data (unwrap! (map-get? pool-participants 
+          { pool-id: pool-id, participant: tx-sender }) err-unauthorized)))
+    (if (and (>= (get stake participant-data) withdrawal-amount)
+             (>= (get available-capital pool-data) withdrawal-amount))
+      (begin
+        (try! (as-contract (transfer-internal tx-sender tx-sender withdrawal-amount)))
+        (map-set pool-participants
+          { pool-id: pool-id, participant: tx-sender }
+          { stake: (- (get stake participant-data) withdrawal-amount) })
+        (map-set risk-pools
+          { pool-id: pool-id }
+          (merge pool-data 
+            { total-capital: (- (get total-capital pool-data) withdrawal-amount),
+              available-capital: (- (get available-capital pool-data) withdrawal-amount) }))
+        (ok withdrawal-amount))
+      err-pool-insufficient-funds)))
+
+(define-read-only (get-pool-info (pool-id uint))
+  (map-get? risk-pools { pool-id: pool-id }))
+
+(define-read-only (get-participant-stake (pool-id uint) (participant principal))
+  (map-get? pool-participants { pool-id: pool-id, participant: participant }))
+
+(define-read-only (get-pool-count)
+  (var-get pool-nonce))

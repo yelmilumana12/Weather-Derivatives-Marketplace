@@ -241,3 +241,64 @@
 
 (define-read-only (get-pool-count)
   (var-get pool-nonce))
+
+
+(define-map contract-metrics
+  { contract-id: uint }
+  {
+    total-views: uint,
+    purchase-attempts: uint,
+    last-viewed-block: uint,
+    creation-block: uint
+  })
+
+(define-private (get-contract-metrics (contract-id uint))
+  (default-to 
+    { total-views: u0, purchase-attempts: u0, last-viewed-block: u0, creation-block: u0 }
+    (map-get? contract-metrics { contract-id: contract-id })))
+
+(define-private (calculate-time-decay (contract-id uint))
+  (let ((contract-data (map-get? contracts { contract-id: contract-id }))
+        (metrics (get-contract-metrics contract-id)))
+    (match contract-data
+      contract-info
+        (let ((blocks-remaining (- (get expiry-block contract-info) stacks-block-height))
+              (total-duration (- (get expiry-block contract-info) (get creation-block metrics))))
+          (if (> total-duration u0)
+            (/ (* blocks-remaining u10000) total-duration)
+            u0))
+      u0)))
+
+(define-public (record-contract-view (contract-id uint))
+  (let ((metrics (get-contract-metrics contract-id)))
+    (map-set contract-metrics
+      { contract-id: contract-id }
+      (merge metrics 
+        { total-views: (+ (get total-views metrics) u1),
+          last-viewed-block: stacks-block-height }))
+    (ok true)))
+
+(define-public (initialize-contract-metrics (contract-id uint))
+  (begin
+    (map-set contract-metrics
+      { contract-id: contract-id }
+      { total-views: u0, purchase-attempts: u0, last-viewed-block: stacks-block-height, creation-block: stacks-block-height })
+    (ok true)))
+
+(define-read-only (get-contract-analytics (contract-id uint))
+  (let ((metrics (get-contract-metrics contract-id))
+        (decay-factor (calculate-time-decay contract-id)))
+    (ok { 
+      total-views: (get total-views metrics),
+      purchase-attempts: (get purchase-attempts metrics),
+      last-viewed-block: (get last-viewed-block metrics),
+      time-decay-factor: decay-factor,
+      popularity-score: (+ (get total-views metrics) (* (get purchase-attempts metrics) u5))
+    })))
+
+(define-read-only (get-trending-score (contract-id uint))
+  (let ((metrics (get-contract-metrics contract-id))
+        (blocks-since-view (- stacks-block-height (get last-viewed-block metrics))))
+    (if (< blocks-since-view u100)
+      (/ (get total-views metrics) (+ blocks-since-view u1))
+      u0)))
